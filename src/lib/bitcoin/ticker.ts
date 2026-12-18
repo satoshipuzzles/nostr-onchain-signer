@@ -50,8 +50,14 @@ export async function fetchBlockchainStatus(chain: Chain = 'btc'): Promise<Block
   return status;
 }
 
-// XBT/USD as published by the Flippening tracker (NeoxEX BTCB2/BTC × Coinbase BTC/USD).
-const XBT_PRICE_API = 'https://the-flippening.vercel.app/api/summary';
+// XBT/USD from Kilombino, who reads the NonKYC XBT/USDT market: first the bridge's price feed
+// (two decimals), then his mempool explorer's standard /v1/prices. NeoxEX is winding down, so the
+// Flippening tracker that priced off it is only a last resort.
+const XBT_PRICE_SOURCES: Array<{ url: string; read: (d: any) => number }> = [
+  { url: 'https://bridge.kilombino.com/api/info', read: (d) => Number(d?.prices?.own_usdt) },
+  { url: 'https://mempool.kilombino.com/api/v1/prices', read: (d) => Number(d?.USD) },
+  { url: 'https://the-flippening.vercel.app/api/summary', read: (d) => Number(d?.xbt?.usd) },
+];
 
 const STATUS_BAR_CHAIN_KEY = 'status_bar_chain';
 export const STATUS_BAR_CHAIN_EVENT = 'status-bar-chain';
@@ -71,15 +77,18 @@ export function saveStatusBarChain(chain: Chain): void {
 }
 
 async function fetchXbtPrice(): Promise<number> {
-  const res = await fetch(XBT_PRICE_API, { signal: AbortSignal.timeout(12_000) });
-  if (!res.ok) throw new Error('Failed to fetch XBT price');
-  const data = await res.json();
-  const usd = Number(data?.xbt?.usd);
-  if (!(usd > 0)) throw new Error('No XBT price');
-  return usd;
+  for (const src of XBT_PRICE_SOURCES) {
+    try {
+      const res = await fetch(src.url, { signal: AbortSignal.timeout(8_000) });
+      if (!res.ok) continue;
+      const usd = src.read(await res.json());
+      if (usd > 0 && Number.isFinite(usd)) return usd;
+    } catch {}
+  }
+  throw new Error('No XBT price');
 }
 
-/** XBT (BLAKE2b chain): height and fees via the proxy, USD price from the Flippening tracker. */
+/** XBT (BLAKE2b chain): height and fees via the proxy, USD price from Kilombino's feed. */
 async function fetchXbtStatus(): Promise<BlockchainStatus> {
   const key = `${CACHE_KEY}_xbt`;
   let cached: BlockchainStatus | null = null;
