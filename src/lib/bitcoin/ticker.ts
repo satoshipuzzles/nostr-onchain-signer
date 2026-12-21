@@ -11,6 +11,8 @@ const MEMPOOL_API = 'https://mempool.space/api';
 export interface BlockchainStatus {
   blockHeight: number;
   btcPriceUsd: number;
+  /** when the price was last read from a source (ms); older than a few minutes means it is stale */
+  priceAt?: number;
   fees: {
     fastest: number;
     halfHour: number;
@@ -21,7 +23,9 @@ export interface BlockchainStatus {
 }
 
 const CACHE_KEY = 'blockchain_status_cache';
-const CACHE_TTL = 60_000; // 1 minute
+const CACHE_TTL = 25_000;
+/** A price older than this is not shown: on a thin market an old number is a wrong number. */
+export const PRICE_MAX_AGE = 5 * 60_000;
 
 export async function fetchBlockchainStatus(chain: Chain = 'btc'): Promise<BlockchainStatus> {
   if (chain === 'xbt') return fetchXbtStatus();
@@ -79,7 +83,7 @@ export function saveStatusBarChain(chain: Chain): void {
 async function fetchXbtPrice(): Promise<number> {
   for (const src of XBT_PRICE_SOURCES) {
     try {
-      const res = await fetch(src.url, { signal: AbortSignal.timeout(8_000) });
+      const res = await fetch(src.url, { signal: AbortSignal.timeout(8_000), cache: 'no-store' });
       if (!res.ok) continue;
       const usd = src.read(await res.json());
       if (usd > 0 && Number.isFinite(usd)) return usd;
@@ -107,6 +111,7 @@ async function fetchXbtStatus(): Promise<BlockchainStatus> {
   const status: BlockchainStatus = {
     blockHeight: height.status === 'fulfilled' ? height.value : cached?.blockHeight ?? 0,
     btcPriceUsd: price.status === 'fulfilled' ? price.value : cached?.btcPriceUsd ?? 0,
+    priceAt: price.status === 'fulfilled' ? Date.now() : cached?.priceAt ?? 0,
     fees: fees.status === 'fulfilled' ? fees.value : cached?.fees ?? { fastest: 1, halfHour: 1, hour: 1, economy: 1 },
     lastUpdated: Date.now(),
   };

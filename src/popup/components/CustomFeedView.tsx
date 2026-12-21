@@ -6,10 +6,11 @@ import { AuthContext } from '@/popup/context/AuthContext';
 import { useProfile } from '@/popup/hooks/useNostr';
 import { useFeedFilters, passesFilters } from '@/lib/nostr/feed-filters';
 import { useSteadyList, NewNotesPill } from '@/popup/hooks/useSteadyList';
+import { useNewNotes } from '@/popup/hooks/useNewNotes';
 import { publishEvent } from '@/lib/nostr/publish';
 import { getViewerReadRelays } from '@/lib/nostr/query';
 import {
-  runRecipe, latestDvmResult, askDvmAnonymously, dvmRequestTemplate, awaitDvmAnswer, FEED_STORE_RELAYS,
+  runRecipe, recipeWatchPlan, recipeKeeps, latestDvmResult, askDvmAnonymously, dvmRequestTemplate, awaitDvmAnswer, FEED_STORE_RELAYS,
   type FeedDef, type FeedItem, type DvmStatus,
 } from '@/lib/nostr/feed-store';
 import type { FeedNote } from '@/lib/nostr/feed';
@@ -120,7 +121,33 @@ export function CustomFeedView({ def, publicKey, followingPubkeys, onSelectNote,
   // While you read, notes on screen stay put. A newest-first feed holds late arrivals that
   // belong above you behind the pill; a ranked feed or a provider's picks re-order only below.
   const ranked = def.type === 'dvm' || def.recipe?.ranking === 'foryou';
-  const steady = useSteadyList(passing, itemId, { resetKey: `${def.addr}|${recipeKey}|${run}`, mode: ranked ? 'ranked' : 'newest', rendered: shown });
+  const steady = useSteadyList(passing, itemId, { resetKey: `${def.addr}|${recipeKey}|${run}`, mode: ranked ? 'ranked' : 'newest', rendered: shown, settleMs: 4000 });
+
+  // Recipe feeds are watched for newer notes. They wait behind the pill: a newest-first feed
+  // takes them in at the top when asked, a ranked one is run again.
+  const newestShown = useMemo(() => Math.min(Math.floor(Date.now() / 1000), items.reduce((m, i) => Math.max(m, i.note.created_at), 0)), [items]);
+  const planRef = useRef<Awaited<ReturnType<typeof recipeWatchPlan>> | undefined>(undefined);
+  useEffect(() => { planRef.current = undefined; }, [def.addr, recipeKey, followsKey]);
+  const keeps = useMemo(() => (def.recipe ? recipeKeeps(def.recipe) : () => false), [recipeKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  const fresh = useNewNotes({
+    key: `${def.addr}|${recipeKey}|${run}`,
+    enabled: !preview && done && def.type === 'recipe' && !!def.recipe,
+    since: ranked ? 0 : newestShown,
+    plan: async () => {
+      if (planRef.current === undefined) planRef.current = await recipeWatchPlan(def.recipe!, { me: publicKey, follows: followingPubkeys });
+      const p = planRef.current;
+      return p && { relays: p.relays, filters: (since) => p.filters(since) as never };
+    },
+    accept: (e) => e.pubkey !== publicKey && !!planRef.current?.kinds.includes(e.kind) && keeps(e as FeedNote) && passesFilters(e as FeedNote, prefs),
+  });
+  const showFresh = () => {
+    if (ranked) { setRun((n) => n + 1); return; }
+    const add = fresh.events.map((e) => ({ note: { id: e.id, pubkey: e.pubkey, content: e.content, created_at: e.created_at, tags: e.tags, kind: e.kind } as FeedNote }));
+    const have = new Set(items.map((i) => i.note.id));
+    setItems((prev) => [...add.filter((i) => !have.has(i.note.id)), ...prev].sort((a, b) => b.note.created_at - a.note.created_at));
+    fresh.clear();
+    steady.release();
+  };
   const visible = useMemo(() => steady.list.slice(0, shown), [steady.list, shown]);
 
   const itemsRef = useRef(steady.list);
@@ -181,7 +208,7 @@ export function CustomFeedView({ def, publicKey, followingPubkeys, onSelectNote,
         </div>
       )}
 
-      {!preview && <NewNotesPill count={steady.held} onClick={steady.release} />}
+      {!preview && <NewNotesPill count={steady.held + fresh.count} pubkeys={fresh.pubkeys} onClick={fresh.count ? showFresh : steady.release} />}
       <div ref={steady.anchorRef} />
       <div className="divide-y divide-white/5">
         {visible.map((i) => (

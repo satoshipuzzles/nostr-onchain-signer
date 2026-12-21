@@ -516,6 +516,56 @@ export function recipeFilterPrefs(r: Recipe): FeedFilterPrefs {
   return { ...DEFAULT_FILTERS, only: r.filters.only, hideReplies: r.filters.noReplies, hideReposts: r.filters.noReposts, hideHashtags: r.filters.noHashtags, mutedWords: r.filters.mutedWords };
 }
 
+interface RecipePlan {
+  relays: string[];
+  kinds: number[];
+  /** the recipe's relay filters for events after `since`; a relay-only feed asks from `relaySince` */
+  build: (since: number, limit: number, relaySince?: number) => Record<string, unknown>[];
+}
+
+/** Where a recipe reads and what it asks: its people (follow sets resolved), hashtags and relays. */
+async function planRecipe(recipe: Recipe, ctx: RunContext, cancelled: () => boolean = () => false): Promise<RecipePlan | null> {
+  const viewer = await getViewerReadRelays().catch(() => [] as string[]);
+  const usual = [...new Set([...viewer.slice(0, 4), ...DEFAULT_RELAYS, 'wss://relay.ditto.pub'])].filter((r) => !/primal\.net/i.test(r));
+  const own = recipe.sources.relays.filter((r) => !/primal\.net/i.test(r));
+  const s = recipe.sources;
+  const setMembers = await followSetMembers(s.followSets, usual);
+  const authors = [...new Set([...s.authors, ...(s.follows ? [...ctx.follows] : []), ...setMembers])].slice(0, 1000);
+  if (cancelled()) return null;
+  let relays = own.length ? own : usual;
+  if (!own.length && authors.length) {
+    const outbox = await outboxRelaysFor(authors.slice(0, 300), 4).catch(() => [] as string[]);
+    relays = [...new Set([...usual, ...outbox.filter((r) => !/primal\.net/i.test(r))])].slice(0, 10);
+  }
+  if (cancelled()) return null;
+  const kinds = s.kinds.length ? s.kinds : DEFAULT_RECIPE_KINDS;
+  const tags = s.hashtags;
+  const build = (since: number, limit: number, relaySince = since) => {
+    const filters: Record<string, unknown>[] = [];
+    if (authors.length && tags.length && s.match === 'all') {
+      for (const a of chunk(authors, 250)) filters.push({ kinds, authors: a, '#t': tags, since, limit });
+    } else {
+      for (const a of chunk(authors, 250)) filters.push({ kinds, authors: a, since, limit });
+      if (tags.length) filters.push({ kinds, '#t': tags, since, limit });
+    }
+    if (!filters.length) filters.push({ kinds, since: relaySince, limit }); // a relay feed: everything there
+    return filters;
+  };
+  return { relays, kinds, build };
+}
+
+/** Whether a note belongs in this recipe's feed for this reader (its filters, mutes, junk). */
+export function recipeKeeps(recipe: Recipe): (n: FeedNote) => boolean {
+  const prefs = recipeFilterPrefs(recipe);
+  return (n) => !mutedNow().has(n.pubkey) && !isJunk(n) && passesFilters(n, prefs);
+}
+
+/** For the "new notes" pill: the recipe's relays and its filters from a moment on. */
+export async function recipeWatchPlan(recipe: Recipe, ctx: RunContext): Promise<{ relays: string[]; kinds: number[]; filters: (since: number) => Record<string, unknown>[] } | null> {
+  const plan = await planRecipe(recipe, ctx);
+  return plan && { relays: plan.relays.slice(0, 8), kinds: plan.kinds, filters: (since) => plan.build(since, 40) };
+}
+
 /**
  * Run a recipe: gather from its sources, drop what its filters (and the viewer's mutes)
  * leave out, then order it. Calls onUpdate as results land. Returns a cancel.
@@ -523,31 +573,12 @@ export function recipeFilterPrefs(r: Recipe): FeedFilterPrefs {
 export function runRecipe(recipe: Recipe, ctx: RunContext, onUpdate: (items: FeedItem[], done: boolean) => void): () => void {
   let cancelled = false;
   (async () => {
-    const viewer = await getViewerReadRelays().catch(() => [] as string[]);
-    const usual = [...new Set([...viewer.slice(0, 4), ...DEFAULT_RELAYS, 'wss://relay.ditto.pub'])].filter((r) => !/primal\.net/i.test(r));
-    const own = recipe.sources.relays.filter((r) => !/primal\.net/i.test(r));
-    const s = recipe.sources;
-    const setMembers = await followSetMembers(s.followSets, usual);
-    const authors = [...new Set([...s.authors, ...(s.follows ? [...ctx.follows] : []), ...setMembers])].slice(0, 1000);
-    if (cancelled) return;
-    let relays = own.length ? own : usual;
-    if (!own.length && authors.length) {
-      const outbox = await outboxRelaysFor(authors.slice(0, 300), 4).catch(() => [] as string[]);
-      relays = [...new Set([...usual, ...outbox.filter((r) => !/primal\.net/i.test(r))])].slice(0, 10);
-    }
-    if (cancelled) return;
-    const kinds = s.kinds.length ? s.kinds : DEFAULT_RECIPE_KINDS;
+    const plan = await planRecipe(recipe, ctx, () => cancelled);
+    if (!plan || cancelled) return;
+    const { relays, kinds } = plan;
     const ranked = recipe.ranking === 'foryou';
     const since = now() - (ranked ? 36 : 72) * HOUR;
-    const tags = s.hashtags;
-    const filters: Record<string, unknown>[] = [];
-    if (authors.length && tags.length && s.match === 'all') {
-      for (const a of chunk(authors, 250)) filters.push({ kinds, authors: a, '#t': tags, since, limit: 300 });
-    } else {
-      for (const a of chunk(authors, 250)) filters.push({ kinds, authors: a, since, limit: 300 });
-      if (tags.length) filters.push({ kinds, '#t': tags, since, limit: 300 });
-    }
-    if (!filters.length) filters.push({ kinds, since: now() - 12 * HOUR, limit: 300 }); // a relay feed: everything there
+    const filters = plan.build(since, 300, now() - 12 * HOUR);
     const prefs = recipeFilterPrefs(recipe);
     const notes = new Map<string, FeedNote>();
     const keep = (n: FeedNote) => {

@@ -50,7 +50,7 @@ const TABS: { mode: FeedMode; label: string; icon: typeof Globe }[] = [
 ];
 
 /** How often the page quietly asks the relays for anything newer. */
-const LIVE_POLL_MS = 45_000;
+const LIVE_POLL_MS = 30_000;
 const noteId = (n: FeedNote) => n.id;
 
 /** Engagement is fetched for notes as they scroll into view, in batches. */
@@ -150,7 +150,7 @@ export function Feed({ publicKey, followingPubkeys, onViewProfile, refreshToken 
   const [composerVisible, setComposerVisible] = useState(true);
   const composerRef = useRef<HTMLDivElement>(null);
   const { embeds } = useEmbedPlayer();
-  const [relayStatus, setRelayStatus] = useState<{ up: number; total: number }>({ up: 0, total: 0 });
+  const [relayStatus, setRelayStatus] = useState<{ up: number; total: number; down: string[] }>({ up: 0, total: 0, down: [] });
   const [loadError, setLoadError] = useState('');
   // reader's filters (Filters panel); with any on, more notes are kept so enough pass
   const { prefs: filterPrefs } = useFeedFilters();
@@ -167,6 +167,9 @@ export function Feed({ publicKey, followingPubkeys, onViewProfile, refreshToken 
   const mutedRef = useRef<Set<string>>(new Set());
   const notesRef = useRef<FeedNote[]>([]);
   notesRef.current = notes;
+  const pendingRef = useRef<FeedNote[]>([]);
+  pendingRef.current = pendingNew;
+  const steadyOpenRef = useRef<() => void>(() => {});
   const relayUrlsRef = useRef<string[]>([]);
   const loadGenRef = useRef(0);
 
@@ -203,13 +206,16 @@ export function Feed({ publicKey, followingPubkeys, onViewProfile, refreshToken 
       const wanted = relayUrlsRef.current;
       if (wanted.length === 0) return;
       let up = 0;
+      const down: string[] = [];
       for (const url of wanted) {
         const key = url.replace(/\/+$/, '');
+        let on = false;
         for (const [u, ok] of status) {
-          if (ok && u.replace(/\/+$/, '') === key) { up += 1; break; }
+          if (ok && u.replace(/\/+$/, '') === key) { on = true; break; }
         }
+        if (on) up += 1; else down.push(key.replace(/^wss:\/\//, ''));
       }
-      setRelayStatus({ up, total: wanted.length });
+      setRelayStatus((prev) => (prev.up === up && prev.total === wanted.length && prev.down.join() === down.join() ? prev : { up, total: wanted.length, down }));
     };
     const t = setInterval(tick, 3000);
     tick();
@@ -366,10 +372,15 @@ export function Feed({ publicKey, followingPubkeys, onViewProfile, refreshToken 
     const filter = buildFilter(activeMode);
     if (!filter) return;
 
-    pollTimerRef.current = setInterval(async () => {
-      if (document.hidden) return;
+    let polling = false;
+    const poll = async () => {
+      if (document.hidden || polling) return;
+      polling = true;
+      setTimeout(() => { polling = false; }, 12_000);
       const current = notesRef.current;
-      const newest = current.length > 0 ? Math.max(...current.map((n) => n.created_at)) : Math.floor(Date.now() / 1000) - 300;
+      const nowS = Math.floor(Date.now() / 1000);
+      // a note dated in the future must not push the cursor past real time
+      const newest = current.length > 0 ? Math.min(nowS, Math.max(...current.map((n) => n.created_at), ...pendingRef.current.map((n) => n.created_at))) : nowS - 300;
       const relayUrls = await getRelayUrls();
       const found: FeedNote[] = [];
       const close = subscribeFeed(
@@ -378,21 +389,27 @@ export function Feed({ publicKey, followingPubkeys, onViewProfile, refreshToken 
         (note) => { if (!mutedRef.current.has(note.pubkey)) found.push(note); },
         () => {
           close();
+          polling = false;
           if (found.length === 0) return;
           const known = new Set(notesRef.current.map((n) => n.id));
-          const fresh = found.filter((n) => !known.has(n.id) && n.pubkey !== publicKey);
-          const mine = found.filter((n) => !known.has(n.id) && n.pubkey === publicKey);
+          const ok = (n: FeedNote) => !known.has(n.id) && n.created_at <= Math.floor(Date.now() / 1000) + 300;
+          const fresh = found.filter((n) => ok(n) && n.pubkey !== publicKey);
+          const mine = found.filter((n) => ok(n) && n.pubkey === publicKey);
           // Your own posts go straight in; other people's wait behind the pill.
-          if (mine.length > 0) setNotes((prev) => mergeNotes(prev, mine, mutedRef.current));
+          if (mine.length > 0) { steadyOpenRef.current(); setNotes((prev) => mergeNotes(prev, mine, mutedRef.current)); }
           if (fresh.length > 0) {
             setPendingNew((prev) => mergeNotes(prev, fresh, mutedRef.current));
             hydrate(fresh);
           }
         },
       );
-    }, LIVE_POLL_MS);
+    };
+    pollTimerRef.current = setInterval(poll, LIVE_POLL_MS);
+    // back on the tab after a while away: look straight away rather than at the next tick
+    const onVisible = () => { if (!document.hidden && notesRef.current.length) void poll(); };
+    document.addEventListener('visibilitychange', onVisible);
 
-    return () => { if (pollTimerRef.current) clearInterval(pollTimerRef.current); };
+    return () => { if (pollTimerRef.current) clearInterval(pollTimerRef.current); document.removeEventListener('visibilitychange', onVisible); };
   }, [activeMode, buildFilter, getRelayUrls, hydrate, publicKey]);
 
   function showPending() {
@@ -539,10 +556,26 @@ export function Feed({ publicKey, followingPubkeys, onViewProfile, refreshToken 
   // What is rendered: while you read further down, late arrivals that belong above you wait
   // behind the pill instead of pushing the note you are on (see useSteadyList)
   const steady = useSteadyList(visibleNotes, noteId, {
-    resetKey: `${activeMode}|${hashtagSubmitted}|${refreshToken ?? 0}`,
+    // a change of filters is the reader's own doing: show it at once, not behind the pill
+    resetKey: `${activeMode}|${hashtagSubmitted}|${refreshToken ?? 0}|${filtering ? JSON.stringify(effectivePrefs) : ''}`,
     mode: 'newest',
+    settleMs: 4000,
   });
-  const waiting = pendingNew.length + steady.held;
+  steadyOpenRef.current = steady.open;
+  // the pill counts what would actually show: polled notes that pass the reader's filters, plus late arrivals held back
+  const pendingVisible = useMemo(() => (filtering
+    ? pendingNew.filter((n) => passesFilters(n, effectivePrefs, { inner: parseRepost(n)?.inner, profile: profiles.get(n.pubkey) }))
+    : pendingNew), [pendingNew, filtering, effectivePrefs, profiles]);
+  const waiting = pendingVisible.length + steady.held;
+  // whose notes are waiting: the polled ones, then the late arrivals held back
+  const waitingPubkeys = useMemo(() => {
+    const out = pendingVisible.map((n) => n.pubkey);
+    if (steady.held > 0) {
+      const on = new Set(steady.list.map(noteId));
+      for (const n of visibleNotes) if (!on.has(n.id)) out.push(n.pubkey);
+    }
+    return out;
+  }, [pendingVisible, steady.held, steady.list, visibleNotes]);
 
   // keep loading older notes while the end of the list is in view, or while too few pass the filters
   useEffect(() => {
@@ -581,7 +614,7 @@ export function Feed({ publicKey, followingPubkeys, onViewProfile, refreshToken 
         relayUrls,
         { mode: 'following', pubkeys: [publicKey], limit: 5 },
         (n) => found.push(n),
-        () => { close(); if (found.length) setNotes((prev) => mergeNotes(prev, found, mutedRef.current)); },
+        () => { close(); if (found.length) { steady.open(); setNotes((prev) => mergeNotes(prev, found, mutedRef.current)); } },
       );
     }, 1500);
   };
@@ -654,7 +687,8 @@ export function Feed({ publicKey, followingPubkeys, onViewProfile, refreshToken 
               className={`flex items-center gap-1 text-[11px] whitespace-nowrap pl-2 ${
                 relayStatus.total === 0 ? 'text-gray-600' : relayStatus.up === 0 ? 'text-red-400' : 'text-gray-500'
               }`}
-              title="Relays connected"
+              title={relayStatus.down.length ? `Relays connected. Not answering right now: ${relayStatus.down.join(', ')}. The rest carry the feed, and these are retried in the background.` : 'Relays connected'}
+              data-testid="relay-badge"
             >
               <Radio className="w-3 h-3" />
               {relayStatus.total > 0 ? <>{relayStatus.up}/{relayStatus.total}<span className="hidden sm:inline"> relays</span></> : '…'}
@@ -729,7 +763,7 @@ export function Feed({ publicKey, followingPubkeys, onViewProfile, refreshToken 
       )}
 
       {/* New notes pill */}
-      {!exploring && <NewNotesPill count={waiting} onClick={showPending} />}
+      {!exploring && <NewNotesPill count={waiting} pubkeys={waitingPubkeys} onClick={showPending} />}
 
       {/* Feed content */}
       <div hidden={exploring}>

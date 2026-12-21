@@ -9,7 +9,8 @@ import { type ProfileMetadata } from '@/lib/nostr/social';
 import { NoteCard } from '@/popup/components/NoteCard';
 import { ClickableAvatar } from '@/popup/components/ClickableAvatar';
 import { Server, Loader2, Search, X, ChevronDown, ChevronUp, Code2, RefreshCw, Hash, Filter as FilterIcon, KeyRound, AlertTriangle } from 'lucide-react';
-import { explorerRelay, needsAuth, needsNarrowerFilter, needsSearch, reasonPrefix, COMMON_KINDS, type QueryResult } from '@/lib/nostr/explorer-relay';
+import { explorerRelay, needsAuth, needsNarrowerFilter, needsSearch, rateLimited, reasonPrefix, COMMON_KINDS, type QueryResult } from '@/lib/nostr/explorer-relay';
+import { NewNotesPill } from '@/popup/hooks/useSteadyList';
 import { SavedChips } from '@/popup/components/SavedChips';
 import { FeedFilterPanel } from '@/popup/components/FeedFilterPanel';
 import { useFeedFilters, passesFilters, activeFilterCount, useReplyMode } from '@/lib/nostr/feed-filters';
@@ -22,7 +23,8 @@ import { AuthContext } from '@/popup/context/AuthContext';
 // are also looked up on a profile indexer.
 
 const SAVED_KEY = 'nostronchain_explore_relay';
-const SAMPLE_SIZE = 400;
+// kept modest: the sample is read on top of the events themselves, and busy relays budget reads per address
+const SAMPLE_SIZE = 150;
 const PAGE = 40;
 const PROFILE_RELAYS = ['wss://purplepag.es'];
 
@@ -118,7 +120,7 @@ function explain(r: QueryResult): string {
   const p = reasonPrefix(r.closed);
   if (p === 'auth-required') return 'This relay only answers people who log in to it (NIP-42).';
   if (p === 'restricted') return `This relay restricts reads: ${why.replace(/^restricted:\s*/, '')}`;
-  if (p === 'rate-limited') return 'The relay is rate-limiting this connection. Wait a moment and try again.';
+  if (p === 'rate-limited' || rateLimited(r)) return 'This relay is limiting how much it sends to your address right now. It was asked again and still said to wait. Give it a minute, then press refresh.';
   if (needsSearch(r)) return 'This relay only answers searches. Type something in the search box.';
   if (needsNarrowerFilter(r)) return `The relay wants narrower questions: “${why}”`;
   return `The relay said: “${why}”`;
@@ -240,6 +242,8 @@ export function RelayExplorer({ onSelectNote, onViewProfile }: Props) {
     setSample(null);
     setSampleNote('');
     const conn = explorerRelay(relay);
+    // the events themselves are asked first (queries to one relay go one at a time); the sample follows
+    await new Promise((res) => setTimeout(res, 400));
     let r = await conn.query({ limit: SAMPLE_SIZE }, 9000, (n, of) => setSampleNote(`The relay turned the connection away. Trying again (${n} of ${of})…`));
     setSampleNote('');
     // some relays refuse a filter with no kind ("filters must specify at least one kind"): ask for common kinds
@@ -335,7 +339,9 @@ export function RelayExplorer({ onSelectNote, onViewProfile }: Props) {
     const conn = explorerRelay(relay);
     (async () => {
       const mine = gen;
-      let r = await conn.query(filter, 9000, (n, of) => { if (mine === genRef.current) setRefusal(`The relay turned the connection away. Trying again (${n} of ${of})…`); });
+      let r = await conn.query(filter, 9000,
+        (n, of) => { if (mine === genRef.current) setRefusal(`The relay turned the connection away. Trying again (${n} of ${of})…`); },
+        (secs) => { if (mine === genRef.current) setRefusal(`The relay asked for a short wait. Trying again in ${secs} s…`); });
       if (!r.events.length && !filter.kinds && needsNarrowerFilter(r)) {
         needsKindRef.current = true;
         r = await conn.query({ ...filter, kinds: COMMON_KINDS });
@@ -350,6 +356,49 @@ export function RelayExplorer({ onSelectNote, onViewProfile }: Props) {
       askProfiles(r.events);
     })();
   }, [relay, query, buildFilter, askProfiles, authTick, searchOnly]);
+
+  // ─── Newer events wait behind a pill ─────────────────────
+  const [pendingEv, setPendingEv] = useState<NostrEvent[]>([]);
+  const eventsRef = useRef(events);
+  eventsRef.current = events;
+  const pendingEvRef = useRef(pendingEv);
+  pendingEvRef.current = pendingEv;
+  const topRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    setPendingEv([]);
+    if (!relay || query.search.trim()) return; // search results are ranked by the relay, not by time
+    const gen = genRef.current;
+    let busy = false;
+    const check = async () => {
+      if (busy || document.hidden || gen !== genRef.current || !eventsRef.current.length) return;
+      const { filter } = buildFilter(query);
+      if (!filter) return;
+      busy = true;
+      try {
+        const nowS = Math.floor(Date.now() / 1000);
+        const newest = Math.min(nowS, Math.max(...eventsRef.current.slice(0, 50).map((e) => e.created_at), ...pendingEvRef.current.slice(0, 50).map((e) => e.created_at)));
+        const r = await explorerRelay(relay).query({ ...filter, since: newest + 1, limit: PAGE }, 6000);
+        if (gen !== genRef.current || !r.events.length) return;
+        const known = new Set([...eventsRef.current, ...pendingEvRef.current].map((e) => e.id));
+        const fresh = r.events.filter((e) => !known.has(e.id) && e.created_at <= nowS + 300);
+        if (!fresh.length) return;
+        setPendingEv((prev) => [...fresh, ...prev].sort((a, b) => b.created_at - a.created_at).slice(0, 200));
+        askProfiles(fresh);
+      } finally { busy = false; }
+    };
+    const timer = setInterval(check, 40_000);
+    const onVisible = () => { if (!document.hidden) void check(); };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => { clearInterval(timer); document.removeEventListener('visibilitychange', onVisible); };
+  }, [relay, query, buildFilter, askProfiles, authTick]);
+  function showPendingEv() {
+    setEvents((prev) => {
+      const known = new Set(prev.map((e) => e.id));
+      return [...pendingEv.filter((e) => !known.has(e.id)), ...prev].sort((a, b) => b.created_at - a.created_at);
+    });
+    setPendingEv([]);
+    topRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
 
   async function loadOlder() {
     if (loadingMore || exhausted || !events.length) return;
@@ -626,6 +675,8 @@ export function RelayExplorer({ onSelectNote, onViewProfile }: Props) {
       {!loading && events.length > 0 && visibleEvents.length === 0 && (
         <p className="px-6 py-8 text-center text-[14px] text-gray-500">None of the {events.length} loaded events match your filters{exhausted ? '.' : '. Looking further back…'}</p>
       )}
+      <NewNotesPill count={pendingEv.length} pubkeys={pendingEv.map((e) => e.pubkey)} onClick={showPendingEv} label={`${pendingEv.length > 99 ? '99+' : pendingEv.length} new ${query.kind === 1 ? (pendingEv.length === 1 ? 'note' : 'notes') : (pendingEv.length === 1 ? 'event' : 'events')}`} />
+      <div ref={topRef} />
       <div className="divide-y divide-white/5" data-testid="relay-events">
         {visibleEvents.map((e) => (e.kind === 1 || e.kind === 1111)
           ? (

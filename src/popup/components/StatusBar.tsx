@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react';
-import { fetchBlockchainStatus, loadStatusBarChain, STATUS_BAR_CHAIN_EVENT, type BlockchainStatus } from '@/lib/bitcoin/ticker';
+import { fetchBlockchainStatus, loadStatusBarChain, STATUS_BAR_CHAIN_EVENT, PRICE_MAX_AGE, type BlockchainStatus } from '@/lib/bitcoin/ticker';
 import { Zap, Blocks, DollarSign } from 'lucide-react';
 
 export function StatusBar() {
@@ -23,9 +23,13 @@ export function StatusBar() {
     }
     setStatus(null);
     loadStatus();
-    intervalRef.current = setInterval(loadStatus, 60_000);
+    intervalRef.current = setInterval(() => { if (!document.hidden) loadStatus(); }, 30_000);
+    // back on the tab: the number on screen may be hours old, so read it again at once
+    const onVisible = () => { if (!document.hidden) loadStatus(); };
+    document.addEventListener('visibilitychange', onVisible);
     return () => {
       live = false;
+      document.removeEventListener('visibilitychange', onVisible);
       if (intervalRef.current) clearInterval(intervalRef.current);
     };
   }, [chain]);
@@ -38,7 +42,7 @@ export function StatusBar() {
         {chain.toUpperCase()}
       </span>
 
-      {status.btcPriceUsd > 0 && (
+      {status.btcPriceUsd > 0 && (chain !== 'xbt' || Date.now() - (status.priceAt ?? 0) < PRICE_MAX_AGE) && (
         <span className="flex items-center gap-1">
           <DollarSign className="w-3 h-3 text-white" />
           <span className="font-mono">

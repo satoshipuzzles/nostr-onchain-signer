@@ -6,10 +6,11 @@ import { NoteCard } from '@/popup/components/NoteCard';
 import { useEngagement } from '@/popup/hooks/useNostr';
 import { useProfile } from '@/popup/hooks/useNostr';
 import { mutedNow, onMutesChanged } from '@/lib/nostr/mute';
-import { DEFAULT_RELAYS } from '@/lib/nostr/query';
-import { useFeedFilters, passesFilters, useReplyMode } from '@/lib/nostr/feed-filters';
-import { useSteadyList } from '@/popup/hooks/useSteadyList';
-import { runAlgo, loadTune, saveTune, loadLess, saveLess, clearAlgoCache, DEFAULT_TUNE, type Ranked, type AlgoTune, type ShowLess, type WhyKind } from '@/lib/nostr/algo';
+import { DEFAULT_RELAYS, getViewerReadRelays } from '@/lib/nostr/query';
+import { useFeedFilters, passesFilters, useReplyMode, isReply } from '@/lib/nostr/feed-filters';
+import { useSteadyList, NewNotesPill } from '@/popup/hooks/useSteadyList';
+import { useNewNotes } from '@/popup/hooks/useNewNotes';
+import { isJunk, runAlgo, loadTune, saveTune, loadLess, saveLess, clearAlgoCache, DEFAULT_TUNE, type Ranked, type AlgoTune, type ShowLess, type WhyKind } from '@/lib/nostr/algo';
 import type { FeedNote } from '@/lib/nostr/feed';
 
 interface Props {
@@ -48,6 +49,7 @@ export function ForYouFeed({ publicKey, followingPubkeys, onSelectNote, onViewPr
   const [tuneOpen, setTuneOpen] = useState(false);
   const [menuFor, setMenuFor] = useState<string | null>(null);
   const [run, setRun] = useState(0);
+  const [doneAt, setDoneAt] = useState(0);
   const [muted, setMuted] = useState<Set<string>>(() => new Set(mutedNow()));
   const { prefs } = useFeedFilters();
   const [replyMode] = useReplyMode('foryou');
@@ -67,14 +69,49 @@ export function ForYouFeed({ publicKey, followingPubkeys, onSelectNote, onViewPr
       tune, less, includeReplies: replyMode === 'both',
     }, (list, finished) => {
       setRanked(list);
-      if (finished) setDone(true);
+      if (finished) { setDone(true); setDoneAt((t) => t || Math.floor(Date.now() / 1000)); }
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [publicKey, followsKey, muted, tune, less, replyMode, run, prefs.mutedWords.join('|')]);
 
   const passing = useMemo(() => ranked.filter((r) => passesFilters(r.note, prefs)), [ranked, prefs]);
   // once you scroll, what is on screen keeps its place; later re-ranks only reorder below it
-  const steady = useSteadyList(passing, rankedId, { resetKey: `${publicKey}|${run}`, mode: 'ranked', rendered: shown });
+  // the first page also stops re-ranking a few seconds after it appears, so the note being read stays put
+  const steady = useSteadyList(passing, rankedId, {
+    resetKey: `${publicKey}|${run}|${replyMode}|${JSON.stringify(tune)}|${less.authors.length}:${less.topics.length}`,
+    mode: 'ranked', rendered: shown, settleMs: 6000,
+  });
+
+  // Notes posted since this list was made, by the people you follow and the people already in
+  // it. They are only counted: the pill re-runs the feed when the reader asks for them.
+  const rankedForWatch = useRef(ranked);
+  rankedForWatch.current = ranked;
+  const fresh = useNewNotes({
+    key: `${publicKey}|${run}`,
+    enabled: done && ranked.length > 0,
+    since: doneAt,
+    plan: async () => {
+      const authors = [...new Set([...followingPubkeys, ...rankedForWatch.current.slice(0, 200).map((r) => r.note.pubkey)])]
+        .filter((pk) => pk !== publicKey).slice(0, 500);
+      if (!authors.length) return null;
+      const viewer = await getViewerReadRelays().catch(() => [] as string[]);
+      const relays = [...new Set([...viewer.slice(0, 3), ...DEFAULT_RELAYS, 'wss://relay.ditto.pub'])].filter((r) => !/primal\.net/i.test(r)).slice(0, 7);
+      const groups: string[][] = [];
+      for (let i = 0; i < authors.length; i += 250) groups.push(authors.slice(i, i + 250));
+      return { relays, filters: (since) => groups.map((a) => ({ kinds: [1, 20, 21, 22], authors: a, since, limit: 40 })) };
+    },
+    accept: (e) => {
+      const n = e as FeedNote;
+      return !muted.has(n.pubkey) && !isJunk(n) && (replyMode === 'both' || !isReply(n)) && passesFilters(n, prefs);
+    },
+  });
+  const showFresh = () => {
+    clearAlgoCache();
+    setDoneAt(0);
+    setShown(PAGE);
+    setRun((n) => n + 1);
+    steady.anchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
   const visible = useMemo(() => steady.list.slice(0, shown), [steady.list, shown]);
   const ids = useMemo(() => visible.map((r) => r.note.id), [visible]);
   const engagement = useEngagement(done ? ids : [], DEFAULT_RELAYS);
@@ -122,7 +159,7 @@ export function ForYouFeed({ publicKey, followingPubkeys, onSelectNote, onViewPr
         <p className="text-[12px] text-gray-400 flex-1">
           <b className="text-gray-200">Nostr Onchain algorithm</b> · {seeded ? 'picked from what Bitcoiners on Nostr are sharing' : 'picked from your network'}{!done && ranked.length ? ' · still tuning…' : ''}
         </p>
-        <button onClick={(e) => { e.stopPropagation(); clearAlgoCache(); setRun((n) => n + 1); }} className="p-2 rounded-lg hover:bg-white/10 text-gray-400" aria-label="Refresh" title="Refresh">
+        <button onClick={(e) => { e.stopPropagation(); clearAlgoCache(); setDoneAt(0); setRun((n) => n + 1); }} className="p-2 rounded-lg hover:bg-white/10 text-gray-400" aria-label="Refresh" title="Refresh">
           <RefreshCw className={`w-4 h-4 ${!done ? 'animate-spin' : ''}`} />
         </button>
         <button onClick={(e) => { e.stopPropagation(); setTuneOpen(true); }} className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white/5 border border-white/10 text-[12px] text-gray-200 hover:bg-white/10">
@@ -145,6 +182,7 @@ export function ForYouFeed({ publicKey, followingPubkeys, onSelectNote, onViewPr
         <p className="px-6 py-12 text-center text-sm text-gray-500">Nothing to recommend right now{prefs.only !== 'all' ? ' with your filters on' : ''}. Try Refresh, or turn discovery up in Tune.</p>
       )}
 
+      <NewNotesPill count={fresh.count} pubkeys={fresh.pubkeys} onClick={showFresh} />
       <div ref={steady.anchorRef} />
       <div className="divide-y divide-white/5">
         {visible.map((r) => (

@@ -35,6 +35,14 @@ export function needsNarrowerFilter(r: QueryResult): boolean {
 export function needsSearch(r: QueryResult): boolean {
   return /search.*required/i.test([r.closed || '', ...r.notices].join(' '));
 }
+/** The relay said it is rate-limiting; `waitMs` is how long it asked us to wait, when it said. */
+export function rateLimited(r: QueryResult): { waitMs: number } | null {
+  const text = [r.closed || '', ...r.notices].join(' ');
+  if (!/rate.?limit|too many|slow down|budget exhausted/i.test(text)) return null;
+  const m = /retry in (\d+)\s*(ms|s)\b/i.exec(text);
+  const ms = m ? Number(m[1]) * (m[2].toLowerCase() === 's' ? 1000 : 1) : 3000;
+  return { waitMs: Math.max(800, Math.min(ms + 400, 20_000)) };
+}
 export function needsAuth(r: QueryResult): boolean {
   return reasonPrefix(r.closed) === 'auth-required' || /auth-required/i.test(r.notices.join(' '));
 }
@@ -128,8 +136,33 @@ export class ExplorerRelay {
     }
   }
 
+  private queue: Promise<unknown> = Promise.resolve();
+
+  /**
+   * One question at a time per relay, and patient with rate limits: busy relays budget reads
+   * per address (relay.damus.io allows about 1 MB a minute), so two questions at once, or a
+   * question straight after a big one, came back as "rate-limited" and the tab looked broken.
+   * A rate-limited answer with nothing in it is asked again after the wait the relay names.
+   */
+  query(filter: Record<string, unknown>, waitMs = 9000, onRetry?: (attempt: number, of: number) => void, onWait?: (seconds: number) => void): Promise<QueryResult> {
+    const run = async () => {
+      let r = await this.queryOnce(filter, waitMs, onRetry);
+      for (let i = 0; i < 3 && !r.events.length; i++) {
+        const limited = rateLimited(r);
+        if (!limited) break;
+        onWait?.(Math.ceil(limited.waitMs / 1000));
+        await new Promise((res) => setTimeout(res, limited.waitMs * (i + 1)));
+        r = await this.queryOnce(filter, waitMs, onRetry);
+      }
+      return r;
+    };
+    const p = this.queue.then(run, run);
+    this.queue = p.catch(() => undefined);
+    return p;
+  }
+
   /** One REQ, settled at EOSE, CLOSED, connection loss or `waitMs`. */
-  async query(filter: Record<string, unknown>, waitMs = 9000, onRetry?: (attempt: number, of: number) => void): Promise<QueryResult> {
+  private async queryOnce(filter: Record<string, unknown>, waitMs = 9000, onRetry?: (attempt: number, of: number) => void): Promise<QueryResult> {
     const notices: string[] = [];
     try { await this.connectPatiently(onRetry); } catch (e) {
       return { events: [], notices, timedOut: false, connectError: e instanceof Error ? e.message : String(e) };

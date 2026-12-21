@@ -162,6 +162,9 @@ export function subscribeFeed(
         const e = event as unknown as NostrEvent;
         if (!e.id || seenIds.has(e.id)) return;
         seenIds.add(e.id);
+        // a note dated ahead of the clock would sit at the top of a newest-first feed until its
+        // time comes (a spam trick on Global); a few minutes of clock drift is allowed
+        if (e.created_at > Date.now() / 1000 + 300) return;
         const note: FeedNote = {
           id: e.id,
           pubkey: e.pubkey,
